@@ -1,0 +1,376 @@
+name: API Change Inspector
+run-name: Inspector ${{ github.event_name }} ${{ github.event.pull_request.base.sha || github.event.before }} ${{ github.event.pull_request.head.sha || github.sha }}
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare contract revisions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          FORK: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          EVENT: ${{ github.event_name }}
+          FILE: "openapi.json"
+        run: |
+          node --input-type=module <<'INSPECTOR_JS'
+          const verbs = new Set([
+            "get",
+            "put",
+            "post",
+            "delete",
+            "patch",
+            "head",
+            "options",
+            "trace",
+          ]);
+          const isObject = (v) =>
+            v !== null && typeof v === "object" && !Array.isArray(v);
+          const esc = (key) => String(key).replaceAll("~", "~0").replaceAll("/", "~1");
+          const pointer = (...keys) => "#/" + keys.map(esc).join("/");
+          const own = (obj, key) => isObject(obj) && Object.hasOwn(obj, key);
+          const limit = 25000;
+          export function inspectDocument(doc, label) {
+            if (
+              !isObject(doc) ||
+              !/^3\.(0|1)\.\d+$/.test(doc.openapi) ||
+              !isObject(doc.paths)
+            )
+              throw new Error(
+                label +
+                  " must be an OpenAPI 3.0 or 3.1 JSON document with a paths object.",
+              );
+            if (
+              !isObject(doc.info) ||
+              typeof doc.info.title !== "string" ||
+              typeof doc.info.version !== "string"
+            )
+              throw new Error(
+                label + " needs a text title and version in its info object.",
+              );
+            const operations = new Map(),
+              warnings = new Set();
+            let visits = 0;
+            function count() {
+              if (++visits > limit)
+                throw new Error(label + " exceeds the supported schema complexity.");
+            }
+            function resolve(value, at) {
+              const seen = new Set();
+              while (isObject(value) && own(value, "$ref")) {
+                count();
+                const ref = value.$ref;
+                if (typeof ref !== "string" || !ref.startsWith("#/") || seen.has(ref)) {
+                  warnings.add(
+                    label + " skipped an external or cyclic reference at " + at,
+                  );
+                  return null;
+                }
+                seen.add(ref);
+                let target = doc;
+                for (const token of ref.slice(2).split("/")) {
+                  const key = token.replaceAll("~1", "/").replaceAll("~0", "~");
+                  target = own(target, key) ? target[key] : undefined;
+                }
+                if (!isObject(target)) {
+                  warnings.add(label + " could not resolve " + ref);
+                  return null;
+                }
+                if (
+                  Object.keys(value).some(
+                    (k) => k !== "$ref" && !["description", "summary"].includes(k),
+                  )
+                ) {
+                  warnings.add(label + " skipped reference siblings at " + at);
+                  return null;
+                }
+                value = target;
+                at = ref;
+              }
+              return { value, at };
+            }
+            for (const [path, item] of Object.entries(doc.paths)) {
+              if (!path.startsWith("/")) continue;
+              const pathItem = resolve(item, pointer("paths", path));
+              if (!pathItem || !isObject(pathItem.value)) continue;
+              for (const [method, op] of Object.entries(pathItem.value)) {
+                if (!verbs.has(method)) continue;
+                if (!isObject(op))
+                  throw new Error(
+                    label + " has an invalid " + method + " operation at " + path,
+                  );
+                const name = method.toUpperCase() + " " + path;
+                const base = pathItem.at + "/" + method,
+                  parts = new Map();
+                function body(part, raw, at) {
+                  const resolved = resolve(raw, at);
+                  if (!resolved || !isObject(resolved.value)) {
+                    return;
+                  }
+                  for (const [media, entry] of Object.entries(
+                    resolved.value.content || {},
+                  )) {
+                    if (!/^(application\/json|[^;]+\+json)(;|$)/i.test(media)) continue;
+                    const fields = new Map(),
+                      root = resolved.at + "/content/" + esc(media) + "/schema";
+                    let complete = true;
+                    function walk(schema, at, tokens, required, parents) {
+                      count();
+                      const r = resolve(schema, at);
+                      if (
+                        !r ||
+                        !isObject(r.value) ||
+                        parents.has(r.value) ||
+                        parents.size > 30 ||
+                        ["allOf", "oneOf", "anyOf", "not", "if", "then", "else"].some(
+                          (k) => own(r.value, k),
+                        )
+                      ) {
+                        warnings.add(
+                          label + " skipped an incomplete or composed schema at " + at,
+                        );
+                        complete = false;
+                        return;
+                      }
+                      const s = r.value,
+                        type = Array.isArray(s.type)
+                          ? [...s.type].sort().join(" | ")
+                          : s.type || (s.properties ? "object" : null);
+                      if (!type) {
+                        warnings.add(label + " skipped an unspecified type at " + r.at);
+                        complete = false;
+                        return;
+                      }
+                      if (tokens.length)
+                        fields.set(JSON.stringify(tokens), {
+                          field: tokens.join("."),
+                          type,
+                          required,
+                          pointer: r.at,
+                        });
+                      const next = new Set(parents).add(s);
+                      for (const [key, child] of Object.entries(s.properties || {})) {
+                        walk(
+                          child,
+                          r.at + "/properties/" + esc(key),
+                          [...tokens, key],
+                          Array.isArray(s.required) && s.required.includes(key),
+                          next,
+                        );
+                      }
+                      if (s.items)
+                        walk(s.items, r.at + "/items", [...tokens, "[]"], false, next);
+                    }
+                    walk(entry?.schema, root, [], false, new Set());
+                    parts.set(part + " · " + media, { fields, complete });
+                  }
+                }
+                if (op.requestBody)
+                  body("Request", op.requestBody, base + "/requestBody");
+                for (const [status, response] of Object.entries(op.responses || {}))
+                  body(
+                    "Response " + status,
+                    response,
+                    base + "/responses/" + esc(status),
+                  );
+                operations.set(name, { parts, pointer: base });
+              }
+            }
+            return {
+              operations,
+              warnings: [...warnings],
+              title: doc.info?.title || label,
+              version: doc.info?.version || "Unversioned",
+            };
+          }
+          export function compare(before, after) {
+            const old = inspectDocument(before, "Previous contract"),
+              next = inspectDocument(after, "New contract");
+            const findings = [],
+              warnings = [...old.warnings, ...next.warnings];
+            const add = (
+              operation,
+              part,
+              field,
+              rule,
+              severity,
+              previous,
+              current,
+              impact,
+              repair,
+            ) => {
+              findings.push({
+                id: "F" + String(findings.length + 1).padStart(2, "0"),
+                operation,
+                part,
+                field,
+                rule,
+                severity,
+                previous,
+                current,
+                impact,
+                repair,
+              });
+            };
+            for (const operation of new Set([
+              ...old.operations.keys(),
+              ...next.operations.keys(),
+            ])) {
+              const a = old.operations.get(operation),
+                b = next.operations.get(operation);
+              if (!a || !b) {
+                add(
+                  operation,
+                  "Operation",
+                  operation,
+                  a ? "Operation removed" : "Operation added",
+                  a ? "Breaking" : "Additive",
+                  a ? { pointer: a.pointer } : null,
+                  b ? { pointer: b.pointer } : null,
+                  a
+                    ? "Clients calling this operation may lose access."
+                    : "Clients can adopt the new operation.",
+                  "Check client routing and regenerate the affected client methods.",
+                );
+                continue;
+              }
+              for (const scope of new Set([...a.parts.keys(), ...b.parts.keys()])) {
+                const x = a.parts.get(scope),
+                  y = b.parts.get(scope);
+                if (!x || !y) {
+                  warnings.push(
+                    operation +
+                      " · " +
+                      scope +
+                      " exists on only one side. Review its media type or response status manually.",
+                  );
+                  continue;
+                }
+                if (!x.complete || !y.complete) continue;
+                const request = scope.startsWith("Request");
+                const keys = [
+                  ...new Set([...x.fields.keys(), ...y.fields.keys()]),
+                ].sort();
+                for (const k of keys) {
+                  const left = x.fields.get(k),
+                    right = y.fields.get(k),
+                    field = (right || left).field;
+                  const finding = (rule, severity, impact, repair) =>
+                    add(
+                      operation,
+                      scope,
+                      field,
+                      rule,
+                      severity,
+                      left || null,
+                      right || null,
+                      impact,
+                      repair,
+                    );
+                  const parents = JSON.parse(k).slice(0, -1);
+                  // A required child of a newly introduced optional parent cannot break existing requests.
+                  const insideNewParent =
+                    parents.length > 0 && !x.fields.has(JSON.stringify(parents));
+                  if (request && right?.required && !left?.required && !insideNewParent)
+                    finding(
+                      "Required input",
+                      "Breaking",
+                      "Requests that omit " + field + " may fail validation.",
+                      "Update callers to send " +
+                        field +
+                        " as " +
+                        right.type +
+                        ". During migration, consider accepting older requests.",
+                    );
+                  if (left && right && left.type !== right.type)
+                    finding(
+                      "Type changed",
+                      "Breaking",
+                      "Clients using " +
+                        left.type +
+                        " for " +
+                        field +
+                        " may fail validation or parsing.",
+                      "Update the client model from " +
+                        left.type +
+                        " to " +
+                        right.type +
+                        " and test a representative payload.",
+                    );
+                  if (left && !right)
+                    finding(
+                      request ? "Input removed" : "Output removed",
+                      request ? "Review" : left.required ? "Breaking" : "Review",
+                      request
+                        ? "Older callers may still send this field."
+                        : "Clients reading " + field + " may receive no value.",
+                      "Find reads or writes of " +
+                        field +
+                        " in consuming code and migrate them before rollout.",
+                    );
+                  if (!left && right && !(request && right.required && !insideNewParent))
+                    finding(
+                      request ? "Optional input added" : "Output added",
+                      "Additive",
+                      "Consumers can opt in to " +
+                        field +
+                        ". Strict response parsers may need a check.",
+                      "Refresh generated types and verify existing clients tolerate the addition.",
+                    );
+                  if (
+                    left &&
+                    right &&
+                    left.required !== right.required &&
+                    !(request && right.required)
+                  )
+                    finding(
+                      "Presence changed",
+                      !request && !right.required ? "Breaking" : "Review",
+                      "The presence guarantee for " + field + " changed.",
+                      "Review default and missing-value handling in consuming code.",
+                    );
+                }
+              }
+            }
+            return {
+              title: next.title,
+              oldVersion: old.version,
+              newVersion: next.version,
+              operations: new Set([...old.operations.keys(), ...next.operations.keys()])
+                .size,
+              findings,
+              warnings,
+            };
+          }
+          
+          import {appendFileSync} from "node:fs";
+          const { GH_TOKEN, REPO, BASE, HEAD, FILE, EVENT, FORK } = process.env;
+          const headers = {Authorization:"Bearer "+GH_TOKEN, "User-Agent":"api-change-inspector",Accept:"application/vnd.github.raw+json"};
+          async function read(repo, ref){
+           const path=FILE.split("/").map(encodeURIComponent).join("/");
+           const url="https://api.github.com/repos/"+repo+"/contents/"+path+"?ref="+ref;
+           const r=await fetch(url,{headers,redirect:"error"});
+           if(r.status===404)return null;
+           if(!r.ok)throw Error("GitHub read failed ("+r.status+").");
+           const buf=await r.arrayBuffer();if(buf.byteLength>1000000)throw Error("Contract exceeds 1 MB.");
+           return JSON.parse(new TextDecoder().decode(buf));
+          }
+          function summary(s){appendFileSync(process.env.GITHUB_STEP_SUMMARY,s+"\n")}
+          if(!BASE || /^0+$/.test(BASE)){summary("Initial push. There is no previous revision to compare.");process.exit(0)}
+          let base=BASE;
+          if(EVENT==="pull_request"){const r=await fetch("https://api.github.com/repos/"+REPO+"/compare/"+BASE+"..."+HEAD+"?per_page=1",{headers:{...headers,Accept:"application/vnd.github+json"}});if(!r.ok)throw Error("Could not resolve the PR merge base.");base=(await r.json()).merge_base_commit.sha}
+          const [a,b]=await Promise.all([read(REPO,base),read(FORK||REPO,HEAD)]);
+          if(!a||!b){summary("The tracked contract is missing on at least one side. Manual review required.");process.exit(0)}
+          const report=compare(a,b);summary("## API Change Inspector");summary(report.findings.length+" findings across "+report.operations+" operations. "+report.warnings.length+" coverage notes.");
+          const breaking=report.findings.filter(f=>f.severity==="Breaking").length;summary("Breaking findings: "+breaking+".");
+          console.log("INSPECTOR_RESULT "+report.findings.length+" findings, "+breaking+" breaking.");
+          
+          INSPECTOR_JS

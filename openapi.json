@@ -1,0 +1,95 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Dispatch API",
+    "version": "1.0.0",
+    "description": "Fictional parcel dispatch contract for testing API Change Inspector."
+  },
+  "paths": {
+    "/dispatches": {
+      "post": {
+        "operationId": "createDispatch",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewDispatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Dispatch accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchReceipt"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "operationId": "checkHealth",
+        "responses": {
+          "200": {
+            "description": "Service health",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ready": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ready"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "NewDispatch": {
+        "type": "object",
+        "properties": {
+          "destination": {
+            "type": "string"
+          },
+          "priority": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "destination"
+        ]
+      },
+      "DispatchReceipt": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "trackingCode": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "trackingCode"
+        ]
+      }
+    }
+  }
+}
