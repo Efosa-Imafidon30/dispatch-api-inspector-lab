@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Dispatch API",
-    "version": "1.1.0",
+    "version": "2.0.0",
     "description": "Fictional parcel dispatch contract for testing API Change Inspector."
   },
   "paths": {
@@ -68,14 +68,18 @@
             "type": "string"
           },
           "priority": {
-            "type": "integer"
+            "type": "string"
           },
           "note": {
+            "type": "string"
+          },
+          "carrierId": {
             "type": "string"
           }
         },
         "required": [
-          "destination"
+          "destination",
+          "carrierId"
         ]
       },
       "DispatchReceipt": {
@@ -83,14 +87,10 @@
         "properties": {
           "id": {
             "type": "string"
-          },
-          "trackingCode": {
-            "type": "string"
           }
         },
         "required": [
-          "id",
-          "trackingCode"
+          "id"
         ]
       }
     }
