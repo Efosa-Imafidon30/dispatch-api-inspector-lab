@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Dispatch API",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "Fictional parcel dispatch contract for testing API Change Inspector."
   },
   "paths": {
@@ -69,6 +69,9 @@
           },
           "priority": {
             "type": "integer"
+          },
+          "note": {
+            "type": "string"
           }
         },
         "required": [
